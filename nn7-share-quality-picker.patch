@@ -1,0 +1,512 @@
+diff --git a/android/app/src/main/java/com/nn7/grabit/Engine.kt b/android/app/src/main/java/com/nn7/grabit/Engine.kt
+--- a/android/app/src/main/java/com/nn7/grabit/Engine.kt
++++ b/android/app/src/main/java/com/nn7/grabit/Engine.kt
+@@ -86,15 +86,63 @@
+ 
+     private fun userError(e: Throwable, usedCookies: Boolean = false) = UserError(friendlyError(e, usedCookies), 422, rawError(e))
+ 
+-    /** هل يستحق الخطأ محاولة بعميل يوتيوب مختلف؟ */
+-    private fun retryable(e: Throwable): Boolean {
++    private data class ExtractorAttempt(val client: String? = null, val generic: Boolean = false)
++
++    private val youtubeClients = listOf(
++        null,
++        "youtube:player_client=android_vr",
++        "youtube:player_client=tv",
++        "youtube:player_client=web_safari,mweb",
++    )
++
++    private fun isYouTubeUrl(url: String): Boolean {
++        val host = Share.host(url)?.removePrefix("www.") ?: return false
++        return CookieFile.canonical(host) == "youtube.com" ||
++            host == "youtube-nocookie.com" || host.endsWith(".youtube-nocookie.com")
++    }
++
++    private fun requiresAuthentication(e: Throwable): Boolean {
+         val l = rawError(e).lowercase()
+-        return listOf("403", "forbidden", "unable to download", "sign in", "nsig", "n challenge", "requested format", "timed out", "no video formats", "confirm you")
+-            .any { it in l }
+-    }
+-
+-    /** عملاء يوتيوب البديلة؛ الفارغ = الإعداد الافتراضي. تُجرَّب بالترتيب عند الفشل. */
+-    private val clients = listOf(null, "youtube:player_client=android_vr", "youtube:player_client=tv", "youtube:player_client=web_safari,mweb")
++        return listOf(
++            "sign in", "log in", "login required", "private video", "members-only", "members only",
++            "requires authentication", "not a bot", "confirm you", "cookies", "age-restricted",
++            "age restricted", "verify your age", "this video is available to",
++        ).any { it in l }
++    }
++
++    /** بديل آمن للصفحات غير المعروفة: جرّب مستخرج HTML العام فقط عندما يفشل مستخرج الموقع. */
++    private fun genericFallbackAllowed(e: Throwable): Boolean {
++        if (requiresAuthentication(e)) return false
++        val l = rawError(e).lowercase()
++        return listOf(
++            "unsupported url", "no video formats", "no formats", "no suitable extractor",
++            "unable to extract", "failed to extract", "no video could be found",
++            "no video found", "could not find a video",
++        ).any { it in l }
++    }
++
++    /** بدائل YouTube خاصة به؛ المواقع الأخرى لا تُرسل لها إعدادات عملاء YouTube. */
++    private fun attemptsFor(url: String): List<ExtractorAttempt> =
++        if (isYouTubeUrl(url)) youtubeClients.map { ExtractorAttempt(client = it) }
++        else listOf(ExtractorAttempt(), ExtractorAttempt(generic = true))
++
++    private fun shouldTryNext(url: String, e: Throwable, attempt: Int): Boolean {
++        if (requiresAuthentication(e)) return false
++        if (isYouTubeUrl(url)) {
++            val l = rawError(e).lowercase()
++            val retryable = listOf(
++                "403", "forbidden", "unable to download", "nsig", "n challenge",
++                "requested format", "timed out", "no video formats",
++            ).any { it in l }
++            return retryable && attempt < youtubeClients.lastIndex
++        }
++        return attempt == 0 && genericFallbackAllowed(e)
++    }
++
++    private fun applyAttempt(req: YoutubeDLRequest, attempt: ExtractorAttempt) {
++        attempt.client?.let { req.addOption("--extractor-args", it) }
++        if (attempt.generic) req.addOption("--force-generic-extractor")
++    }
+ 
+     private fun runJson(url: String, vararg extra: String): JSONObject {
+         val operation = readLockOrThrow()
+@@ -103,15 +151,17 @@
+             var last: Throwable? = null
+             val ck = Cookies.prepare(url)      // ملف مؤقت لنفس موقع الرابط فقط، أو لا شيء
+             try {
+-                for (client in clients) {
++                for ((index, attempt) in attemptsFor(url).withIndex()) {
+                     val req = YoutubeDLRequest(url)
+                     req.addOption("--dump-single-json")
+                     req.addOption("--no-warnings")
+                     req.addOption("--no-playlist")
+                     req.addOption("--socket-timeout", "20")
+                     req.addOption("--retries", "3")
++                    req.addOption("--extractor-retries", "3")
++                    req.addOption("--retry-sleep", "extractor:exp=1:5")
+                     ck.file?.let { req.addOption("--cookies", it.absolutePath) }
+-                    if (client != null) req.addOption("--extractor-args", client)
++                    applyAttempt(req, attempt)
+                     for (x in extra) req.addOption(x)
+                     try {
+                         val out = synchronized(metadataExecutionLock) { YoutubeDL.getInstance().execute(req).out }
+@@ -122,7 +172,7 @@
+                         throw e
+                     } catch (e: Exception) {
+                         last = e
+-                        if (!retryable(e)) break
++                        if (!shouldTryNext(url, e, index)) break
+                     }
+                 }
+             } finally {
+@@ -288,12 +338,12 @@
+             job.cookieLabel = ck.label.ifEmpty { null }; job.cookieState = ck.state
+             var last: Throwable? = null
+             try {
+-                for ((attempt, client) in clients.withIndex()) {
++                for ((attempt, strategy) in attemptsFor(job.url).withIndex()) {
+                     if (job.stop) throw CancelledException()
+-                    if (attempt > 0) { job.progress = 0.0; job.downloaded = 0; job.note = "محاولة بديلة ($attempt)…" }
++                    if (attempt > 0) { job.progress = 0.0; job.downloaded = 0; job.note = "محاولة استخراج بديلة ($attempt)…" }
+                     val req = buildRequest(job, tmp)
+                     ck.file?.let { req.addOption("--cookies", it.absolutePath) }
+-                    if (client != null) req.addOption("--extractor-args", client)
++                    applyAttempt(req, strategy)
+                     var stream = if (attempt == 0) minOf(doneStreams, expected - 1) else 0
+                     var lastPct = 0f
+                     var firstCb = true
+@@ -331,8 +381,8 @@
+                         last = e
+                         val kind = Failure.classify(rawError(e), ck.file != null)
+                         // أعطال الشبكة/الخادم/التخزين: لا نبدّل العميل ولا نمسح الجزئي؛ سياسة إعادة المحاولة في Jobs
+-                        if (kind in setOf(Fail.NETWORK, Fail.TIMEOUT, Fail.SERVER, Fail.RATE_LIMIT, Fail.STORAGE, Fail.NO_RESUME, Fail.CORRUPT, Fail.DRM, Fail.UNSUPPORTED)) break
+-                        if (!retryable(e)) break
++                        if (kind in setOf(Fail.NETWORK, Fail.TIMEOUT, Fail.SERVER, Fail.RATE_LIMIT, Fail.STORAGE, Fail.NO_RESUME, Fail.CORRUPT, Fail.DRM)) break
++                        if (!shouldTryNext(job.url, e, attempt)) break
+                         tmp.listFiles()?.forEach { it.deleteRecursively() }   // رابط/عميل مختلف = لا نُكمل فوق جزئي قد لا يطابقه
+                         job.restarts++; job.restartReason = "تغيّر مصدر الملف فبدأ التنزيل من جديد بأمان"
+                         job.resumeBytes = 0
+@@ -360,6 +410,8 @@
+         req.addOption("--continue")
+         req.addOption("--no-overwrites")
+         req.addOption("--retries", "6")
++        req.addOption("--extractor-retries", "3")
++        req.addOption("--retry-sleep", "extractor:exp=1:5")
+         req.addOption("--fragment-retries", "6")
+         req.addOption("--file-access-retries", "3")
+         req.addOption("--retry-sleep", "http:exp=1:20")
+diff --git a/server.py b/server.py
+--- a/server.py
++++ b/server.py
+@@ -215,7 +215,53 @@
+ 
+ def ydl_base() -> dict:
+     return {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 20, "retries": 3,
+-            "extractor_retries": 2}
++            "extractor_retries": 3}
++
++
++def _requires_authentication(error: BaseException) -> bool:
++    raw = str(error).lower()
++    return any(token in raw for token in (
++        "sign in", "log in", "login required", "private video", "members-only", "members only",
++        "requires authentication", "not a bot", "confirm you", "cookies", "age-restricted",
++        "age restricted", "verify your age", "this video is available to",
++    ))
++
++
++def _generic_fallback_allowed(error: BaseException) -> bool:
++    if _requires_authentication(error):
++        return False
++    raw = str(error).lower()
++    return any(token in raw for token in (
++        "unsupported url", "no video formats", "no formats", "no suitable extractor",
++        "unable to extract", "failed to extract", "no video could be found",
++        "no video found", "could not find a video",
++    ))
++
++
++def extract_info_resilient(url: str, options: dict, *, download: bool = False, tmp: Path | None = None):
++    """جرّب مستخرج الموقع أولًا ثم مستخرج HTML العام عند فشل الاستخراج فقط.
++    لا يحاول تجاوز تسجيل الدخول أو DRM، ولا يلمس ملفات الاستئناف الموجودة.
++    """
++    def run(opts):
++        with yt_dlp.YoutubeDL(opts) as ydl:
++            raw = ydl.extract_info(url, download=download)
++            if raw and raw.get("entries"):
++                raw = next((entry for entry in raw["entries"] if entry), raw)
++            if download:
++                path = (raw.get("requested_downloads") or [{}])[0].get("filepath") or ydl.prepare_filename(raw)
++                return raw, path
++            return raw
++
++    try:
++        return run(options)
++    except Exception as first:
++        if not _generic_fallback_allowed(first):
++            raise
++        if download and tmp and any(tmp.iterdir()):
++            raise
++        fallback_options = dict(options)
++        fallback_options["force_generic_extractor"] = True
++        return run(fallback_options)
+ 
+ 
+ # ───────────────────────── المصادقة الاختيارية ─────────────────────────
+@@ -300,8 +346,7 @@
+     if use["file"]:
+         opts["cookiefile"] = str(use["file"])
+     try:
+-        with yt_dlp.YoutubeDL(opts) as ydl:
+-            raw = ydl.extract_info(url, download=False)
++        raw = extract_info_resilient(url, opts, download=False)
+     except Exception as e:
+         return jsonify(error=friendly_error(e, bool(use["file"])), detail=str(e)[-1500:]), 422
+     finally:
+@@ -607,11 +652,7 @@
+         if use["file"]:
+             opts["cookiefile"] = str(use["file"])
+         save_jobs()
+-        with yt_dlp.YoutubeDL(opts) as ydl:
+-            res = ydl.extract_info(job["url"], download=True)
+-            if res.get("entries"):
+-                res = next(e for e in res["entries"] if e)
+-            path = (res.get("requested_downloads") or [{}])[0].get("filepath") or ydl.prepare_filename(res)
++        res, path = extract_info_resilient(job["url"], opts, download=True, tmp=tmp)
+         if not os.path.exists(path):
+             raise FileNotFoundError("لم يُعثر على الملف الناتج")
+         job["status"] = "processing"
+diff --git a/static/app.js b/static/app.js
+--- a/static/app.js
++++ b/static/app.js
+@@ -245,16 +245,26 @@
+ $("#sheet-bg").addEventListener("click", closeSheet);
+ document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeSheet(); closePlayer(); } });
+ 
+-function pickDefault(opts) {
+-  if (S.lastSel && opts.some((o) => o.id === S.lastSel)) return S.lastSel;
++function pickDefault(opts, rememberLast = !QUICK) {
++  // إعدادات الجودة هي المرجع في نافذة المشاركة؛ آخر اختيار يدوي لا يتجاوزها.
++  if (rememberLast && S.lastSel && opts.some((o) => o.id === S.lastSel)) return S.lastSel;
+   const st = S.settings || { default_kind: "video", video_height: 720, audio_format: "mp3:192" };
+   if (st.default_kind === "audio") {
+     const id = "a:" + st.audio_format;
+     if (opts.some((o) => o.id === id)) return id;
+-  }
+-  const vids = opts.filter((o) => o.kind === "video");
+-  if (vids.length) return vids.reduce((a, b) => (Math.abs(+b.id.slice(2) - st.video_height) < Math.abs(+a.id.slice(2) - st.video_height) ? b : a)).id;
+-  return opts[0]?.id;
++    const audio = opts.find((o) => o.kind === "audio");
++    if (audio) return audio.id;
++  }
++  const videos = opts.filter((o) => o.kind === "video");
++  const heights = videos.map((o) => ({ id: o.id, height: /^v:(\d+)$/.test(o.id) ? Number(o.id.slice(2)) : null }))
++    .filter((o) => Number.isFinite(o.height));
++  if (heights.length) {
++    const target = Number(st.video_height) || 720;
++    const below = heights.filter((o) => o.height <= target).sort((a, b) => b.height - a.height);
++    return (below[0] || heights.sort((a, b) => a.height - b.height)[0]).id;
++  }
++  if (videos.length) return videos[0].id; // مثل v:best
++  return opts.find((o) => o.kind === "audio")?.id || opts[0]?.id;
+ }
+ 
+ async function openSheet(url, preview) {
+@@ -287,17 +297,22 @@
+ 
+ function renderSheet(info) {
+   const body = $("#sheet-body");
+-  let sel = pickDefault(info.options);
++  let sel = pickDefault(info.options, !QUICK);
+   let expanded = false;
+   const list = el("div");
+   const btn = el("button", { class: "btn big" }, el("span", { text: "تنزيل" }), ic("dl"));
+-
++  const shareTitle = QUICK ? el("div", { class: "sh-share-title" },
++    el("div", {}, el("b", { text: info.options.some((o) => o.kind === "video") ? "تنزيل الفيديو بصيغة" : "تنزيل الصوت بصيغة" }),
++      el("small", { text: "اختر الجودة والصيغة المناسبة" })),
++    ic(info.options.some((o) => o.kind === "video") ? "video" : "music")) : null;
++
++  // ترتيب العناصر مقصود لواجهة RTL: الأيقونة يمينًا، والحجم ثم زر الاختيار يسارًا.
+   const row = (o) => el("button", { class: "opt", role: "radio", "aria-checked": String(o.id === sel),
+     onclick: () => { sel = o.id; draw(); } },
+-    el("span", { class: "radio" }),
++    el("span", { class: "kind" }, ic(o.kind === "audio" ? "music" : "video")),
+     el("span", { class: "lbl" }, el("b", { text: o.label }), o.note ? el("small", { text: o.note }) : null),
+     o.size ? el("span", { class: "sz", text: "≈ " + fmtSize(o.size) }) : null,
+-    el("span", { class: "kind" }, ic(o.kind === "audio" ? "music" : "video")));
++    el("span", { class: "radio" }));
+ 
+   function draw() {
+     const shown = (o) => expanded || o.primary || o.id === sel;
+@@ -319,15 +334,17 @@
+     btn.disabled = true;
+     try {
+       const res = await api("/api/download", { method: "POST", body: { url: info.url, option: sel } });
+-      S.lastSel = sel;
+-      try { localStorage.setItem("sel", sel); } catch { /* ok */ }
+-      if (QUICK) return quitQuick(dupNote(res, "بدأ التنزيل ✓ — تابعه من إشعار صاروخ SSS"));
++      if (!QUICK) {
++        S.lastSel = sel;
++        try { localStorage.setItem("sel", sel); } catch { /* ok */ }
++      }
++      if (QUICK) return quitQuick(dupNote(res, `بدأ التنزيل ✓ (${labelOf(info, sel)}) — تابعه من إشعار صاروخ SSS`));
+       closeSheet();
+       toast("بدأ التنزيل", { label: "عرض", fn: () => show("library") });
+       poll(true);
+     } catch (err) { toast(err.message); btn.disabled = false; }
+   };
+-  body.replaceChildren(...[QUICK ? qHeader(info.site_name) : null, head(info), list,
++  body.replaceChildren(...[QUICK ? qHeader(info.site_name) : null, shareTitle, head(info), list,
+     el("div", { class: "sh-actions" }, btn)].filter(Boolean));
+ }
+ 
+@@ -604,13 +621,7 @@
+   if (QUICK) { window.GrabitNative.toast(msg); setTimeout(() => window.GrabitNative.finish(), 350); } else toast(msg);
+ }
+ /** الخيار الافتراضي المحفوظ في الإعدادات إن كان متاحًا لهذا الرابط (للفيديو: أقرب جودة أقل أو تساويه)، وإلا null. */
+-function quickOption(info) {
+-  const st = S.settings || { default_kind: "video", video_height: 720, audio_format: "mp3:192" };
+-  if (st.default_kind === "audio") { const id = "a:" + st.audio_format; return info.options.some((o) => o.id === id) ? id : null; }
+-  const vids = info.options.filter((o) => o.kind === "video" && /^v:\d+$/.test(o.id)).map((o) => ({ id: o.id, h: +o.id.slice(2) }));
+-  const ok = vids.filter((v) => v.h <= st.video_height).sort((a, b) => b.h - a.h);
+-  return ok.length ? ok[0].id : null;
+-}
++
+ /** صيغة الإعدادات الافتراضية؛ لا تحتاج إلى تحليل الرابط قبل إضافته لقائمة التنزيلات. */
+ function defaultShareOption() {
+   const st = S.settings || { default_kind: "video", video_height: 720, audio_format: "mp3:192" };
+@@ -624,7 +635,7 @@
+ function defaultShareLabel() {
+   const option = defaultShareOption();
+   if (option.startsWith("a:")) return option === "a:m4a" ? "صوت M4A" : `صوت ${option.split(":")[2]}K`;
+-  return `فيديو ${option.slice(2)}p`;
++  return `فيديو حتى ${option.slice(2)}p`;
+ }
+ function sharedSite(url) {
+   try {
+@@ -648,7 +659,7 @@
+ }
+ async function postDownload(url, option) {
+   const res = await api("/api/download", { method: "POST", body: { url, option } });
+-  S.lastSel = option;
++  if (!QUICK) S.lastSel = option;
+   return res;
+ }
+ const labelOf = (info, id) => (info.options.find((o) => o.id === id) || {}).label || id;
+@@ -659,6 +670,7 @@
+   const site = sharedSite(url);
+   const defaultOption = defaultShareOption();
+   $("#sheet").hidden = $("#sheet-bg").hidden = false;
++  $("#sheet").scrollTop = 0;
+ 
+   const startDefault = async (btn) => {
+     if (btn) btn.disabled = true;
+@@ -671,7 +683,7 @@
+     }
+   };
+ 
+-  // الوضع السريع لا يحتاج إلى استخراج كل الجودات؛ يضيف المهمة فورًا بالإعدادات المحفوظة.
++  // وضع التنزيل التلقائي يتجاوز تحليل الجودات ويستخدم إعدادات النوع والدقة المحفوظة.
+   if (S.settings && S.settings.share_mode === "quick") {
+     body.replaceChildren(qHeader(site), el("div", { class: "hint-line", text: "جارٍ إضافة التنزيل بالإعدادات الافتراضية…" }));
+     try {
+@@ -687,7 +699,7 @@
+   }
+ 
+   const fastBtn = el("button", { class: "btn primary", onclick: (e) => startDefault(e.currentTarget) },
+-    ic("bolt"), `تنزيل الآن بالإعدادات الافتراضية • ${defaultShareLabel()}`);
++    ic("bolt"), `تنزيل بالإعدادات الافتراضية • ${defaultShareLabel()}`);
+   const closeBtn = el("button", { class: "btn ghost", onclick: closeSheet }, ic("x"), "إلغاء");
+   body.replaceChildren(qHeader(site), el("div", { class: "spin" }),
+     el("div", { class: "empty", text: "جارٍ قراءة الرابط واستخراج الجودات…", style: "padding-top:0" }),
+@@ -698,32 +710,14 @@
+   catch (err) {
+     if (my !== sheetToken) return;
+     return body.replaceChildren(...[qHeader(site), el("div", { class: "err-box", text: err.message }),
+-      detailEl(err.detail, "sheet"),
+-      fastBtn,
++      detailEl(err.detail, "sheet"), fastBtn,
+       el("button", { class: "btn wide", text: "إعادة المحاولة", onclick: () => openQuick(url) }),
+       closeBtn].filter(Boolean));
+   }
+   if (my !== sheetToken) return;
+ 
+-  const opt = quickOption(info);
+-  const go = async (btn) => {
+-    if (btn) btn.disabled = true;
+-    try {
+-      const res = await postDownload(info.url, opt);
+-      quitQuick(dupNote(res, `بدأ التنزيل ✓ (${labelOf(info, opt)}) — تابعه من إشعار صاروخ SSS`));
+-    } catch (e) { toast(e.message); if (btn) btn.disabled = false; }
+-  };
+-  const ck = info.cookies || {};
+-  const note = ck.state === "used" ? el("div", { class: "hint-line" }, ic("cookie", "ic"), " سيُستخدم ملف Cookies: ", LTR(ck.label || ""))
+-    : ck.state === "expired" ? el("div", { class: "warn-line" }, ic("alert"), "ملف Cookies لهذا الموقع منتهي الصلاحية — حدّثه إن كان المحتوى يتطلب تسجيل الدخول")
+-    : null;
+-  const quickBtn = el("button", { class: "btn primary", disabled: !opt, onclick: (e) => go(e.currentTarget) },
+-    ic("bolt"), el("span", { text: opt ? `تنزيل سريع • ${labelOf(info, opt)}` : "التنزيل الافتراضي غير متاح لهذا الرابط" }));
+-  body.replaceChildren(...[qHeader(info.site_name), head(info), note,
+-    !opt ? el("div", { class: "hint-line", text: "الجودة الافتراضية غير متاحة لهذا الرابط — اختر الجودة يدويًا." }) : null,
+-    el("div", { class: "qbtns" }, quickBtn,
+-      el("button", { class: "btn ghost", onclick: () => renderSheet(info) }, ic("layers"), "اختيار الجودة"),
+-      el("button", { class: "btn ghost", onclick: closeSheet }, ic("x"), "إلغاء"))].filter(Boolean));
++  // اعرض قائمة الصوت والفيديو مباشرة بعد اكتمال التحليل؛ لا تطلب نقرة إضافية لفتح الجودة.
++  renderSheet(info);
+ }
+ 
+ /** عدة روابط: تُعرض للتحديد، ثم تُضاف مباشرة بالإعدادات الافتراضية دون انتظار تحليل كل رابط. */
+diff --git a/static/index.html b/static/index.html
+--- a/static/index.html
++++ b/static/index.html
+@@ -205,7 +205,11 @@
+         <label class="row"><span class="ri"><svg class="ic"><use href="#i-video"/></svg></span><span class="rl">النوع الافتراضي</span>
+           <select id="s-kind"><option value="video">فيديو</option><option value="audio">موسيقى</option></select></label>
+         <label class="row"><span class="ri"><svg class="ic"><use href="#i-hd"/></svg></span><span class="rl">جودة الفيديو الافتراضية</span>
+-          <select id="s-height"><option>360</option><option>480</option><option>720</option><option>1080</option><option>1440</option><option>2160</option></select></label>
++          <select id="s-height">
++            <option value="144">144p</option><option value="240">240p</option><option value="360">360p</option>
++            <option value="480">480p</option><option value="720">720p</option><option value="1080">1080p</option>
++            <option value="1440">2K (1440p)</option><option value="2160">4K (2160p)</option><option value="4320">8K (4320p)</option>
++          </select></label>
+         <label class="row"><span class="ri"><svg class="ic"><use href="#i-music"/></svg></span><span class="rl">صيغة الصوت الافتراضية</span>
+           <select id="s-audio"><option value="m4a">M4A (سريع)</option><option value="mp3:128">MP3 128K</option><option value="mp3:192">MP3 192K</option><option value="mp3:320">MP3 320K</option></select></label>
+         <label class="row"><span class="ri"><svg class="ic"><use href="#i-layers"/></svg></span><span class="rl">تنزيلات متوازية</span>
+@@ -227,9 +231,10 @@
+         <label class="row"><span class="ri"><svg class="ic"><use href="#i-clock"/></svg></span><span class="rl">عدد إعادات المحاولة</span>
+           <select id="s-retries"><option>0</option><option>1</option><option>3</option><option>5</option><option>8</option><option>10</option><option>15</option></select></label>
+         <label class="row native-only" hidden><span class="ri"><svg class="ic"><use href="#i-bolt"/></svg></span><span class="rl">عند المشاركة إلى التطبيق</span>
+-          <select id="s-share"><option value="sheet">نافذة الخيارات</option><option value="quick">تنزيل سريع بالإعدادات الافتراضية</option></select></label>
++          <select id="s-share"><option value="sheet">اختيار الجودة عند كل مشاركة</option><option value="quick">تنزيل تلقائي بالجودة الافتراضية</option></select></label>
+         <button class="row mrow" data-go="cookies" type="button"><span class="ri"><svg class="ic"><use href="#i-cookie"/></svg></span><span class="rl">ملفات تعريف الارتباط</span><svg class="ic chev"><use href="#i-back"/></svg></button>
+       </div>
++      <p class="hint native-only" hidden><svg class="ic"><use href="#i-info"/></svg>في وضع اختيار الجودة تظهر خيارات الصوت والفيديو عند كل مشاركة، وتكون الجودة الافتراضية محددة مسبقًا. في وضع التنزيل التلقائي يستخدم التطبيق النوع والجودة المحددين أعلاه دون إظهار القائمة.</p>
+       <p class="hint"><svg class="ic"><use href="#i-info"/></svg>لا تدعم كل المواقع الاستئناف من نفس البايت؛ إن لم يدعمه موقع يبدأ التنزيل من جديد ويُعرض لك السبب. بعد «إيقاف إجباري» للتطبيق يُستأنف ما لم يكتمل عند فتحه من جديد.</p>
+     </div>
+ 
+diff --git a/static/style.css b/static/style.css
+--- a/static/style.css
++++ b/static/style.css
+@@ -250,20 +250,26 @@
+ .sh-head .thumb{width:132px;box-shadow:inset 0 0 0 2px rgba(255,23,68,.75),0 0 16px rgba(176,38,255,.35)}
+ .sh-title{font-weight:800;font-size:16px;line-height:1.5}
+ .sh-sub{color:var(--muted);font-size:12.5px;margin-top:4px}
++.sh-share-title{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 4px 12px;margin:2px 0 8px;border-bottom:1px solid var(--line)}
++.sh-share-title b{display:block;font-size:17px;font-weight:800}
++.sh-share-title small{display:block;margin-top:2px;color:var(--muted);font-size:12.5px}
++.sh-share-title>.ic{width:25px;height:25px;color:var(--accent)}
+ .group{display:inline-flex;align-items:center;gap:8px;font-size:13.5px;font-weight:700;color:#f3d9ff;padding:5px 16px;border-radius:99px;margin:16px 0 8px;
+   background:linear-gradient(90deg,rgba(255,23,68,.25),rgba(176,38,255,.3));border:1px solid rgba(176,38,255,.6)}
+ .group .ic{width:18px;height:18px;color:#ff7aa0}
+-.opt{display:flex;align-items:center;gap:12px;width:100%;padding:12px 14px;margin:6px 0;text-align:start;border-radius:18px;background:rgba(255,255,255,.03);border:1px solid rgba(176,38,255,.3);transition:all .15s}
+-.opt[aria-checked=true]{background:linear-gradient(90deg,rgba(255,23,68,.28),rgba(255,23,68,.08));border-color:var(--accent);box-shadow:0 0 18px rgba(255,23,68,.35),inset 0 0 0 1px rgba(255,23,68,.35)}
++.opt{display:flex;align-items:center;gap:12px;width:100%;padding:12px 14px;margin:6px 0;text-align:start;border-radius:16px;background:rgba(255,255,255,.025);border:1px solid var(--line2);transition:all .15s}
++.opt[aria-checked=true]{background:linear-gradient(90deg,var(--accent-soft),rgba(255,255,255,.025));border-color:var(--accent);box-shadow:var(--glow),inset 0 0 0 1px var(--accent-soft)}
+ .opt .radio{width:24px;height:24px;border-radius:50%;border:2px solid var(--line2);flex:none;display:grid;place-items:center}
+-.opt[aria-checked=true] .radio{border-color:var(--accent);box-shadow:var(--glow)}
+-.opt[aria-checked=true] .radio::after{content:"";width:12px;height:12px;border-radius:50%;background:var(--accent);animation:pop .25s}
++.opt[aria-checked=true] .radio{border-color:var(--accent);background:var(--accent);color:var(--accent-ink);box-shadow:var(--glow)}
++.opt[aria-checked=true] .radio::after{content:"✓";width:auto;height:auto;border-radius:0;background:none;font-size:15px;font-weight:900;line-height:1;animation:pop .25s}
+ .opt .lbl{flex:1;min-width:0}
+ .opt .lbl b{font-weight:700;font-size:15.5px}
+ .opt .lbl small{display:block;color:var(--muted);font-size:12.5px;margin-top:2px}
+ .opt .sz{font-size:12.5px;background:rgba(255,255,255,.06);padding:4px 12px;border-radius:12px;direction:ltr;flex:none;color:#e6dcf3;border:1px solid var(--line)}
+-.opt[aria-checked=true] .sz{background:rgba(255,23,68,.18);border-color:rgba(255,23,68,.5)}
+-.opt .kind{width:40px;height:40px;border-radius:12px;display:grid;place-items:center;flex:none;color:#ff9ab3;background:rgba(255,255,255,.05);border:1px solid var(--line2)}
++.opt[aria-checked=true] .sz{background:var(--accent-soft);border-color:var(--line2)}
++.opt .kind{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;flex:none;color:var(--accent);background:var(--accent-soft);border:1px solid var(--line2)}
++.opt .sz{min-width:72px;text-align:center}
++@media(max-width:380px){.opt{gap:8px;padding:10px 9px}.opt .kind{width:34px;height:34px}.opt .lbl b{font-size:14px}.opt .lbl small{font-size:11.5px}.opt .sz{min-width:64px;padding:4px 7px}}
+ .more{display:flex;align-items:center;gap:10px;width:100%;padding:12px 16px;margin-top:10px;color:var(--text);border-radius:16px;background:rgba(255,255,255,.04);border:1px solid var(--line)}
+ .more .ic{color:#c58bff}
+ .more b{flex:1;text-align:start;font-weight:600}
+diff --git a/static/sw.js b/static/sw.js
+--- a/static/sw.js
++++ b/static/sw.js
+@@ -1,5 +1,5 @@
+ // يخزّن هيكل الواجهة فقط؛ طلبات /api و /files تذهب دائمًا للشبكة.
+-const CACHE = "sss-v3";
++const CACHE = "sss-v4";
+ const SHELL = ["/", "/static/style.css", "/static/app.js", "/static/cookies.js", "/static/icon.svg"];
+ self.addEventListener("install", (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
+ self.addEventListener("activate", (e) => {
+diff --git a/tests/fake_yt_dlp.py b/tests/fake_yt_dlp.py
+--- a/tests/fake_yt_dlp.py
++++ b/tests/fake_yt_dlp.py
+@@ -46,8 +46,11 @@
+         CALLS.append({"url": url, "download": download, "cookiefile": ck,
+                       "cookies": open(ck, encoding="utf-8").read() if ck and os.path.exists(ck) else None,
+                       "continuedl": self.o.get("continuedl"), "overwrites": self.o.get("overwrites"),
+-                      "retries": self.o.get("retries"), "skip_unavailable_fragments": self.o.get("skip_unavailable_fragments")})
++                      "retries": self.o.get("retries"), "force_generic": self.o.get("force_generic_extractor", False),
++                      "skip_unavailable_fragments": self.o.get("skip_unavailable_fragments")})
+         if "bad.example" in url:
++            raise Exception("ERROR: Unsupported URL: " + url)
++        if "generic.example" in url and not self.o.get("force_generic_extractor"):
+             raise Exception("ERROR: Unsupported URL: " + url)
+         if "needlogin" in url and not ck:
+             raise Exception("ERROR: [site] Sign in to confirm you're not a bot. Use --cookies for authentication")
+diff --git a/tests/test_api.py b/tests/test_api.py
+--- a/tests/test_api.py
++++ b/tests/test_api.py
+@@ -44,6 +44,17 @@
+         self.assertEqual(r.status_code, 400)
+         r = self.c.get("/api/info", query_string={"url": "https://bad.example/v"})
+         self.assertEqual(r.status_code, 422); self.assertIn("غير مدعوم", r.json["error"])
++
++    def test_generic_extractor_fallback_for_public_embeds(self):
++        url = "https://generic.example/embed/clip"
++        r = self.c.get("/api/info", query_string={"url": url})
++        self.assertEqual(r.status_code, 200, r.json)
++        self.assertTrue(fake_yt_dlp.CALLS[-1]["force_generic"])
++
++        jid = self.c.post("/api/download", json={"url": url, "option": "v:720"}).json["id"]
++        j = wait(self.c, jid, {"done", "error"})
++        self.assertEqual(j["status"], "done", j)
++        self.assertTrue(any(call["force_generic"] for call in fake_yt_dlp.CALLS if call["url"] == url))
+ 
+     def test_03_search(self):
+         r = self.c.get("/api/search", query_string={"q": "hello", "source": "youtube"})
