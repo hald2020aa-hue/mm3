@@ -162,3 +162,89 @@ class ShareTest {
         assertEquals("example.org", Share.siteName("https://www.example.org/v"))
     }
 }
+
+class ExtractorOptionsTest {
+    @Test fun newPipeProgressiveAndDashFormatsBecomeCorrectDownloadChoices() {
+        val raw = org.json.JSONObject()
+            .put("duration", 60)
+            .put("formats", org.json.JSONArray()
+                .put(org.json.JSONObject()
+                    .put("format_id", "np-a-140").put("ext", "m4a")
+                    .put("vcodec", "none").put("acodec", "mp4a")
+                    .put("abr", 128).put("filesize", 960_000))
+                .put(org.json.JSONObject()
+                    .put("format_id", "np-v-18").put("ext", "mp4")
+                    .put("height", 360).put("vcodec", "avc1")
+                    .put("acodec", "unknown").put("filesize", 5_000_000))
+                .put(org.json.JSONObject()
+                    .put("format_id", "np-v-137").put("ext", "mp4")
+                    .put("height", 1080).put("vcodec", "avc1")
+                    .put("acodec", "none").put("filesize", 20_000_000)))
+
+        val options = Engine.buildOptions(raw)
+        val byId = (0 until options.length()).map { options.getJSONObject(it) }.associateBy { it.getString("id") }
+
+        assertTrue(byId.containsKey("a:m4a"))
+        assertTrue(byId.containsKey("a:mp3:192"))
+        assertFalse(byId.getValue("v:360").getBoolean("merge"))
+        assertTrue(byId.getValue("v:1080").getBoolean("merge"))
+    }
+
+    @Test fun noAudioTrackDoesNotOfferFakeAudioChoices() {
+        val raw = org.json.JSONObject()
+            .put("duration", 20)
+            .put("formats", org.json.JSONArray().put(
+                org.json.JSONObject().put("format_id", "np-v-18").put("ext", "mp4")
+                    .put("height", 360).put("vcodec", "avc1").put("acodec", "none")
+            ))
+        val options = Engine.buildOptions(raw)
+        val ids = (0 until options.length()).map { options.getJSONObject(it).getString("id") }
+        assertFalse(ids.any { it.startsWith("a:") })
+        assertTrue(ids.contains("v:360"))
+    }
+
+    @Test fun muxedOnlyVideoStillOffersAudioExtraction() {
+        val raw = org.json.JSONObject()
+            .put("duration", 60)
+            .put("formats", org.json.JSONArray().put(
+                org.json.JSONObject().put("format_id", "np-v-18").put("ext", "mp4")
+                    .put("height", 360).put("vcodec", "avc1").put("acodec", "unknown")
+            ))
+        val options = Engine.buildOptions(raw)
+        val ids = (0 until options.length()).map { options.getJSONObject(it).getString("id") }
+        assertTrue(ids.contains("a:m4a"))
+        assertTrue(ids.contains("a:mp3:192"))
+    }
+}
+
+class JavascriptUtilTest {
+    @Test fun convertsStringsAndUnsignedBytesForBotGuard() {
+        assertEquals("new Uint8Array([65,66,67])", com.nn7.grabit.newpipe.potoken.JavascriptUtil.stringToU8("ABC"))
+        val encoded = com.nn7.grabit.newpipe.potoken.JavascriptUtil.u8ToBase64("0,1,255")
+        assertEquals(listOf(0, 1, 255), java.util.Base64.getUrlDecoder().decode(encoded).map { it.toInt() and 0xff })
+    }
+
+    @Test fun parsesIntegrityTokenPayload() {
+        val (token, expiry) = com.nn7.grabit.newpipe.potoken.JavascriptUtil.parseIntegrityTokenData("[\"SGVsbG8=\",123]")
+        assertEquals("new Uint8Array([72,101,108,108,111])", token)
+        assertEquals(123L, expiry)
+    }
+
+    @Test fun mapsChallengeFieldsIntoBotGuardObject() {
+        val inner = org.json.JSONArray()
+            .put("message-id")
+            .put(org.json.JSONArray().put("safe-script"))
+            .put(org.json.JSONArray().put("trusted-url"))
+            .put("interpreter-hash")
+            .put("program-data")
+            .put("global-name")
+            .put("unused")
+            .put("experiment-state")
+        val raw = org.json.JSONArray().put("unused").put(inner).toString()
+        val result = org.json.JSONObject(com.nn7.grabit.newpipe.potoken.JavascriptUtil.parseChallengeData(raw))
+        assertEquals("message-id", result.getString("messageId"))
+        assertEquals("safe-script", result.getJSONObject("interpreterJavascript").getString("privateDoNotAccessOrElseSafeScriptWrappedValue"))
+        assertEquals("program-data", result.getString("program"))
+        assertEquals("global-name", result.getString("globalName"))
+    }
+}

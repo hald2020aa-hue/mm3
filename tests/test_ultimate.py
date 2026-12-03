@@ -1,5 +1,7 @@
 """اختبارات تكامل: مدير Cookies + محرك الاستئناف + المشاركة (بمحرك وهمي، بلا شبكة)."""
 import json, os, sys, tempfile, time, unittest
+from pathlib import Path
+from unittest.mock import patch
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here); sys.path.insert(0, os.path.dirname(here))
 import fake_yt_dlp
@@ -317,6 +319,30 @@ class U(unittest.TestCase):
         again = self.c.post("/api/download", json={"url": url, "option": "v:720"})      # بعد الاكتمال يُسمح بتنزيل جديد
         self.assertFalse(again.json["duplicate"])
         wait(self.c, again.json["id"], {"done"})
+
+    def test_r10b_part_bytes_tolerates_file_removed_during_poll(self):
+        jid = "part-bytes-race"
+        directory = server.TMP / jid
+        directory.mkdir(parents=True, exist_ok=True)
+        part = directory / "chunk.part"
+        part.write_bytes(b"partial")
+        original_is_file = Path.is_file
+        original_stat = Path.stat
+
+        def fake_is_file(path):
+            return True if path == part else original_is_file(path)
+
+        def fake_stat(path, *args, **kwargs):
+            if path == part:
+                raise FileNotFoundError("simulated concurrent cleanup")
+            return original_stat(path, *args, **kwargs)
+
+        try:
+            with patch.object(Path, "is_file", new=fake_is_file), patch.object(Path, "stat", new=fake_stat):
+                self.assertEqual(server.part_bytes(jid), 0)
+        finally:
+            part.unlink(missing_ok=True)
+            directory.rmdir()
 
     def test_r11_parallel_jobs_are_independent(self):
         self.c.post("/api/settings", json={"max_parallel": 3})

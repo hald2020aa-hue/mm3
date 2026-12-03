@@ -510,6 +510,7 @@ async function loadSettingsView() {
     applyTheme(s.theme);
     $("#s-wifi").value = s.wifi_only ? "1" : "0";
     $("#s-limit").value = String(s.limit_kbps || 0);
+    $("#s-newpipe").value = s.newpipe_fallback === false ? "0" : "1";
     $("#s-auto").value = s.auto_resume ? "1" : "0";
     $("#s-retries").value = String(s.max_retries);
     $("#s-share").value = s.share_mode || "sheet";
@@ -532,7 +533,8 @@ $("#s-save").onclick = async () => {
       audio_format: $("#s-audio").value, max_parallel: +$("#s-par").value,
       auto_resume: $("#s-auto").value === "1", max_retries: +$("#s-retries").value,
       ...(NATIVE ? { share_mode: $("#s-share").value } : {}),
-      ...(NATIVE ? { wifi_only: $("#s-wifi").value === "1", limit_kbps: +$("#s-limit").value } : {}) } });
+      ...(NATIVE ? { wifi_only: $("#s-wifi").value === "1", limit_kbps: +$("#s-limit").value,
+        newpipe_fallback: $("#s-newpipe").value === "1" } : {}) } });
     S.lastSel = ""; try { localStorage.removeItem("sel"); } catch { /* ok */ }
     toast("تم الحفظ ✓");
   } catch (e) { toast(e.message); }

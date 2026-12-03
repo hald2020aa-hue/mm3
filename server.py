@@ -61,7 +61,7 @@ COOKIES = core.CookieStore(DATA, lambda: SETTINGS.get("cookies_enabled", True))
 
 
 # ───────────────────────── الإعدادات والمهام (حفظ على القرص) ─────────────────────────
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 
 
 def load_state():
@@ -513,8 +513,21 @@ def pump():
 
 
 def part_bytes(jid: str) -> int:
+    """Best-effort size of partial files; a worker may remove them during API polling."""
     d = TMP / jid
-    return sum(f.stat().st_size for f in d.iterdir() if f.is_file()) if d.is_dir() else 0
+    try:
+        entries = list(d.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    total = 0
+    for f in entries:
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except FileNotFoundError:
+            # A download worker may complete/cancel and remove this file during polling.
+            continue
+    return total
 
 
 def wake(j: dict):

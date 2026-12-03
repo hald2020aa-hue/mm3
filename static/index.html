@@ -218,6 +218,9 @@
           <select id="s-wifi"><option value="0">لا</option><option value="1">نعم</option></select></label>
         <label class="row native-only" hidden><span class="ri"><svg class="ic"><use href="#i-gauge"/></svg></span><span class="rl">حد السرعة</span>
           <select id="s-limit"><option value="0">بلا حد</option><option value="500">500 KB/s</option><option value="1000">1 MB/s</option><option value="2000">2 MB/s</option><option value="5000">5 MB/s</option></select></label>
+        <label class="row native-only" hidden><span class="ri"><svg class="ic"><use href="#i-refresh"/></svg></span><span class="rl">تكامل YTDLnis الاحتياطي (NewPipe + PO Token) عند فشل المحرك الأساسي</span>
+          <select id="s-newpipe"><option value="1">مفعّل</option><option value="0">معطّل</option></select></label>
+        <p class="hint native-only" hidden>يستخدم QuickJS المضمّن مع yt-dlp، ويولّد Web PO Token عند توفره، ثم يجرّب NewPipe واستخراج التدفقات المباشرة عند فشل المحرك الأساسي. لا يفتح المحتوى الخاص أو المحمي بـ DRM دون صلاحية وصول.</p>
         <div class="row native-only" hidden><span class="ri"><svg class="ic"><use href="#i-bell"/></svg></span><span class="rl">الإشعارات</span><b id="st-notif" class="val">…</b><button id="s-notif" class="btn small ghost" type="button">تفعيل</button></div>
       </div>
       <button id="s-save" class="btn big wide"><span>حفظ الإعدادات</span><svg class="ic"><use href="#i-check-c"/></svg></button>

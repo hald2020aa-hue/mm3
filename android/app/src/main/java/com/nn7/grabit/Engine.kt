@@ -4,6 +4,7 @@ import android.content.Context
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.nn7.grabit.newpipe.NewPipeBridge
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -33,6 +34,8 @@ object Engine {
             try {
                 YoutubeDL.getInstance().init(ctx)
                 FFmpeg.getInstance().init(ctx)
+                // NewPipe is a secondary extractor; its failure must never prevent yt-dlp startup.
+                runCatching { NewPipeBridge.init() }
             } catch (e: Exception) {
                 initError = e.message ?: e.toString()
             } finally {
@@ -139,8 +142,14 @@ object Engine {
         return attempt == 0 && genericFallbackAllowed(e)
     }
 
-    private fun applyAttempt(req: YoutubeDLRequest, attempt: ExtractorAttempt) {
-        attempt.client?.let { req.addOption("--extractor-args", it) }
+    private fun applyAttempt(req: YoutubeDLRequest, attempt: ExtractorAttempt, url: String) {
+        if (attempt.client != null) {
+            req.addOption("--extractor-args", attempt.client)
+        } else if (Prefs.newPipeFallback && isYouTubeUrl(url)) {
+            // PO Token generation is best-effort; it must never prevent the primary yt-dlp attempt.
+            runCatching { NewPipeBridge.youtubeExtractorArgs(url) }.getOrNull()
+                ?.let { req.addOption("--extractor-args", it) }
+        }
         if (attempt.generic) req.addOption("--force-generic-extractor")
     }
 
@@ -161,7 +170,7 @@ object Engine {
                     req.addOption("--extractor-retries", "3")
                     req.addOption("--retry-sleep", "extractor:exp=1:5")
                     ck.file?.let { req.addOption("--cookies", it.absolutePath) }
-                    applyAttempt(req, attempt)
+                    applyAttempt(req, attempt, url)
                     for (x in extra) req.addOption(x)
                     try {
                         val out = synchronized(metadataExecutionLock) { YoutubeDL.getInstance().execute(req).out }
@@ -213,19 +222,25 @@ object Engine {
         val list = (0 until fmts.length()).mapNotNull { fmts.optJSONObject(it) }
 
         val audioOnly = list.filter { !it.hasCodec("vcodec") && it.hasCodec("acodec") }
-        val bestAudio = audioOnly.maxByOrNull { it.num("abr") ?: it.num("tbr") ?: 0.0 }
-        val bestAudioSize = bestAudio?.let { fsize(it, dur) } ?: 0L
+        // Some extractors (including NewPipe services) expose audio only inside a progressive A/V stream.
+        val audioSources = audioOnly.ifEmpty { list.filter { it.hasCodec("vcodec") && it.hasCodec("acodec") } }
+        val bestAudio = audioSources.maxByOrNull { it.num("abr") ?: it.num("tbr") ?: 0.0 }
+        val bestAudioSize = if (audioOnly.isNotEmpty()) {
+            bestAudio?.let { fsize(it, dur) } ?: 0L
+        } else if (dur > 0) (192_000L / 8 * dur).toLong() else bestAudio?.let { fsize(it, dur) } ?: 0L
         val m4a = audioOnly.filter { it.str("ext") == "m4a" }
         val m4aSize = m4a.maxByOrNull { it.num("abr") ?: 0.0 }?.let { fsize(it, dur) } ?: bestAudioSize
 
         val out = JSONArray()
-        out.put(opt("a:m4a", "audio", "سريع (M4A)", "الأفضل للتشغيل على الهاتف", m4aSize, true))
-        for ((br, label, note, primary) in listOf(
-            Quad(128, "MP3 (128K)", "يدعم سماعات Bluetooth والهواتف", false),
-            Quad(192, "MP3 كلاسيكي (192K)", "جودة ممتازة وحجم معقول", true),
-            Quad(320, "MP3 (320K)", "أعلى جودة، حجم أكبر", false),
-        )) {
-            out.put(opt("a:mp3:$br", "audio", label, note, if (dur > 0) (br * 1000L / 8 * dur).toLong() else 0L, primary))
+        if (audioSources.isNotEmpty()) {
+            out.put(opt("a:m4a", "audio", "سريع (M4A)", "الأفضل للتشغيل على الهاتف", m4aSize, true))
+            for ((br, label, note, primary) in listOf(
+                Quad(128, "MP3 (128K)", "يدعم سماعات Bluetooth والهواتف", false),
+                Quad(192, "MP3 كلاسيكي (192K)", "جودة ممتازة وحجم معقول", true),
+                Quad(320, "MP3 (320K)", "أعلى جودة، حجم أكبر", false),
+            )) {
+                out.put(opt("a:mp3:$br", "audio", label, note, if (dur > 0) (br * 1000L / 8 * dur).toLong() else 0L, primary))
+            }
         }
 
         // الحجم والدمج لكل ارتفاع: نأخذ أكبر صيغة، وتُضاف حصة الصوت إن كانت الصيغة بلا صوت
@@ -262,6 +277,8 @@ object Engine {
         o.put("duration", info.num("duration") ?: JSONObject.NULL)
         o.put("uploader", info.str("uploader") ?: info.str("channel") ?: "")
         o.put("site", info.str("extractor_key") ?: info.str("extractor") ?: "")
+        o.put("source", info.str("_sss_source") ?: "yt-dlp")
+        o.put("fallback", info.optBoolean("_sss_fallback", false))
         o.put("id", info.str("id") ?: "")
         o.put("options", buildOptions(info))
         return o
@@ -271,11 +288,36 @@ object Engine {
         if (!fresh) synchronized(infoCache) {
             infoCache[url]?.let { if (System.currentTimeMillis() - it.first < 600_000) return it.second }
         }
-        var raw = runJson(url, "--playlist-items", "1")
+        var raw = try {
+            runJson(url, "--playlist-items", "1")
+        } catch (primary: Exception) {
+            if (!Prefs.newPipeFallback || !NewPipeBridge.canHandle(url)) throw primary
+            try {
+                NewPipeBridge.info(url).put("_sss_fallback", true)
+            } catch (secondary: Exception) {
+                throw UserError(
+                    friendlyError(primary),
+                    422,
+                    "yt-dlp: ${rawError(primary)}\nNewPipe: ${rawError(secondary)}"
+                )
+            }
+        }
         raw.optJSONArray("entries")?.let { e ->
             raw = (0 until e.length()).mapNotNull { e.optJSONObject(it) }.firstOrNull() ?: raw
         }
-        val data = summarize(raw, url)
+        var data = summarize(raw, url)
+        if (data.optJSONArray("options")?.length() == 0) {
+            if (Prefs.newPipeFallback && NewPipeBridge.canHandle(url)) {
+                data = try {
+                    summarize(NewPipeBridge.info(url).put("_sss_fallback", true), url)
+                } catch (secondary: Exception) {
+                    throw UserError("لم يتم العثور على صيغ تنزيل صالحة لهذا الرابط", 422, rawError(secondary))
+                }
+            }
+            if (data.optJSONArray("options")?.length() == 0) {
+                throw UserError("لم يتم العثور على صيغ تنزيل صالحة لهذا الرابط", 422)
+            }
+        }
         synchronized(infoCache) {
             infoCache[url] = System.currentTimeMillis() to data
             if (infoCache.size > 200) infoCache.remove(infoCache.keys.first())
@@ -288,8 +330,21 @@ object Engine {
     // ───────── البحث ─────────
     fun search(q: String, source: String): JSONArray {
         val prefix = when (source) { "youtube" -> "ytsearch"; "soundcloud" -> "scsearch"; else -> throw UserError("مصدر بحث غير مدعوم", 400) }
-        val raw = runJson("${prefix}12:$q", "--flat-playlist")
+        val raw = try {
+            runJson("${prefix}12:$q", "--flat-playlist")
+        } catch (primary: Exception) {
+            if (source != "youtube" || !Prefs.newPipeFallback) throw primary
+            return try {
+                NewPipeBridge.search(q)
+            } catch (secondary: Exception) {
+                throw UserError(friendlyError(primary), 422, "yt-dlp: ${rawError(primary)}\nNewPipe: ${rawError(secondary)}")
+            }
+        }
         val entries = raw.optJSONArray("entries") ?: JSONArray()
+        if (entries.length() == 0 && source == "youtube" && Prefs.newPipeFallback) {
+            val fallback = runCatching { NewPipeBridge.search(q) }.getOrNull()
+            if (fallback != null && fallback.length() > 0) return fallback
+        }
         val out = JSONArray()
         for (i in 0 until entries.length()) {
             val e = entries.optJSONObject(i) ?: continue
@@ -331,6 +386,22 @@ object Engine {
         try {
             await()
             tmp.mkdirs()
+            if (job.stop) throw CancelledException()
+            val newPipeMarker = File(tmp, ".newpipe-fallback")
+            if (newPipeMarker.exists()) {
+                if (Prefs.newPipeFallback && NewPipeBridge.canHandle(job.url)) {
+                    // Keep the marker and .part files across pause/restart so NewPipe can resume its own streams.
+                    return NewPipeBridge.download(job, tmp)
+                } else {
+                    newPipeMarker.delete()
+                    tmp.listFiles()?.forEach { it.deleteRecursively() }
+                    job.resumeBytes = 0L
+                    job.downloaded = 0L
+                    job.progress = 0.0
+                    job.total = 0L
+                    job.totalExact = false
+                }
+            }
             val expected = if (job.option.startsWith("v:") && job.merge) 2 else 1
             // ملفات الدفق المكتملة سابقًا (بلا .part) لا يعيد yt-dlp تنزيلها: نبدأ العدّ من بعدها
             val doneStreams = (tmp.listFiles() ?: emptyArray()).count { it.isFile && streamFileRe.containsMatchIn(it.name) }
@@ -343,7 +414,7 @@ object Engine {
                     if (attempt > 0) { job.progress = 0.0; job.downloaded = 0; job.note = "محاولة استخراج بديلة ($attempt)…" }
                     val req = buildRequest(job, tmp)
                     ck.file?.let { req.addOption("--cookies", it.absolutePath) }
-                    applyAttempt(req, strategy)
+                    applyAttempt(req, strategy, job.url)
                     var stream = if (attempt == 0) minOf(doneStreams, expected - 1) else 0
                     var lastPct = 0f
                     var firstCb = true
@@ -391,7 +462,37 @@ object Engine {
             } finally {
                 Cookies.cleanup(ck)
             }
-            throw userError(last ?: RuntimeException("unknown"), ck.file != null)
+            val primary = last ?: RuntimeException("unknown")
+            val primaryKind = Failure.classify(rawError(primary), ck.file != null)
+            val fallbackBlocked = primaryKind in setOf(
+                Fail.NETWORK, Fail.TIMEOUT, Fail.SERVER, Fail.RATE_LIMIT,
+                Fail.STORAGE, Fail.NO_RESUME, Fail.CORRUPT, Fail.DRM
+            )
+            if (Prefs.newPipeFallback && !fallbackBlocked && NewPipeBridge.canHandle(job.url)) {
+                // A different extractor produces different signed URLs; never reuse yt-dlp partials.
+                tmp.listFiles()?.forEach { it.deleteRecursively() }
+                newPipeMarker.createNewFile()
+                job.resumeBytes = 0L
+                job.downloaded = 0L
+                job.progress = 0.0
+                job.total = 0L
+                job.totalExact = false
+                job.speed = 0L
+                job.eta = null
+                job.note = "تعذّر الاستخراج الأساسي؛ تجربة مستخرج NewPipe البديل…"
+                Jobs.onProgress()
+                try {
+                    return NewPipeBridge.download(job, tmp)
+                } catch (secondary: Exception) {
+                    if (job.stop) throw CancelledException()
+                    throw UserError(
+                        friendlyError(primary, ck.file != null),
+                        422,
+                        "yt-dlp: ${rawError(primary)}\nNewPipe: ${rawError(secondary)}"
+                    )
+                }
+            }
+            throw userError(primary, ck.file != null)
         } finally {
             operation.unlock()
         }
@@ -487,6 +588,7 @@ object Engine {
 
     fun cancel(jobId: String) {
         try { YoutubeDL.getInstance().destroyProcessById(jobId) } catch (_: Exception) {}
+        try { NewPipeBridge.cancel(jobId) } catch (_: Exception) {}
     }
 }
 

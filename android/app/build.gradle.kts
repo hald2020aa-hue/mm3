@@ -13,8 +13,8 @@ android {
         applicationId = "com.nn7.grabit"
         minSdk = 29          // Android 10+: حفظ الملفات عبر MediaStore بلا أذونات تخزين
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.5.0"
         // رقم الإيداع: يستخدمه التطبيق لمعرفة إن كان هناك إصدار أحدث في Releases
         buildConfigField("String", "GIT_SHA", "\"${System.getenv("GITHUB_SHA")?.take(7) ?: "dev"}\"")
     }
@@ -71,6 +71,12 @@ dependencies {
     implementation("org.nanohttpd:nanohttpd:2.3.1")
     implementation("io.github.junkfood02.youtubedl-android:library:$ytdl")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdl")
+
+    // YTDLnis integration: NewPipe fallback extractor + Web PO Token provider.
+    implementation("com.github.teamnewpipe:newpipeextractor:v0.27.1")
+    implementation("com.squareup.okhttp3:okhttp:5.3.2")
+    implementation("com.google.code.gson:gson:2.13.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")   // org.json الحقيقي لاختبارات JVM (النسخة المدمجة في android.jar مجرد stubs)

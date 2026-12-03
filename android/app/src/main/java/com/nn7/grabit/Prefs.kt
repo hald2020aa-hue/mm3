@@ -43,6 +43,10 @@ object Prefs {
     var autoResume: Boolean
         get() = sp.getBoolean("auto_resume", true)
         set(v) = sp.edit().putBoolean("auto_resume", v).apply()
+    /** تجربة NewPipe تلقائيًا إذا فشل yt-dlp في استخراج الرابط. */
+    var newPipeFallback: Boolean
+        get() = sp.getBoolean("newpipe_fallback", true)
+        set(v) = sp.edit().putBoolean("newpipe_fallback", v).apply()
     var lastEngineUpdate: Long
         get() = sp.getLong("last_engine_update", 0L)
         set(v) = sp.edit().putLong("last_engine_update", v).apply()
@@ -50,7 +54,8 @@ object Prefs {
     fun toJson(): JSONObject = JSONObject().put("download_dir", DIR).put("default_kind", defaultKind)
         .put("video_height", videoHeight).put("audio_format", audioFormat).put("max_parallel", maxParallel)
         .put("theme", theme).put("wifi_only", wifiOnly).put("limit_kbps", limitKbps)
-        .put("cookies_enabled", cookiesEnabled).put("share_mode", shareMode).put("max_retries", maxRetries).put("auto_resume", autoResume)
+        .put("cookies_enabled", cookiesEnabled).put("share_mode", shareMode).put("max_retries", maxRetries)
+        .put("auto_resume", autoResume).put("newpipe_fallback", newPipeFallback)
 
     fun update(b: JSONObject) {
         if (b.optString("default_kind") in setOf("video", "audio")) defaultKind = b.getString("default_kind")
@@ -68,5 +73,6 @@ object Prefs {
         val r = b.optInt("max_retries", -1)
         if (r in 0..20) maxRetries = r
         if (b.has("auto_resume")) autoResume = b.optBoolean("auto_resume")
+        if (b.has("newpipe_fallback")) newPipeFallback = b.optBoolean("newpipe_fallback")
     }
 }
